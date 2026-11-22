@@ -1,0 +1,290 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main", "develop"]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  # ── Backend Tests ────────────────────────────────────────────────────────────
+  test-backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: roadintelligence_test
+          POSTGRES_USER: roaduser
+          POSTGRES_PASSWORD: roadpass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U roaduser -d roadintelligence_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7.2-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://roaduser:roadpass@localhost:5432/roadintelligence_test
+      REDIS_URL: redis://localhost:6379/0
+      APP_ENV: test
+      PYTHONPATH: backend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install pytest pytest-asyncio pytest-cov httpx
+
+      - name: Wait for services to be ready
+        run: |
+          until pg_isready -h localhost -U roaduser -d roadintelligence_test; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+          echo "PostgreSQL is ready"
+
+      - name: Run database migrations
+        run: |
+          cd backend
+          alembic upgrade head
+        env:
+          DATABASE_URL: postgresql://roaduser:roadpass@localhost:5432/roadintelligence_test
+
+      - name: Run backend tests
+        working-directory: .
+        run: |
+          pytest backend/tests/ \
+            -v \
+            --tb=short \
+            --cov=backend \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -x
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          file: ./coverage.xml
+          flags: backend
+          name: backend-coverage
+
+  # ── Parking ANPR Tests ───────────────────────────────────────────────────────
+  test-parking-anpr:
+    name: Parking ANPR Tests
+    runs-on: ubuntu-latest
+
+    env:
+      APP_ENV: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: services/parking_anpr/requirements.txt
+
+      - name: Install parking ANPR dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r services/parking_anpr/requirements.txt
+          pip install pytest pytest-asyncio pytest-cov httpx
+
+      - name: Run parking ANPR tests (excluding model-dependent tests)
+        env:
+          PYTHONPATH: .
+        run: |
+          pytest services/parking_anpr/tests/ \
+            -v \
+            --tb=short \
+            --cov=services/parking_anpr \
+            --cov-report=xml \
+            --ignore=services/parking_anpr/tests/test_detector.py \
+            -x
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          file: ./coverage.xml
+          flags: parking-anpr
+          name: parking-anpr-coverage
+
+  # ── Frontend Tests ───────────────────────────────────────────────────────────
+  test-frontend:
+    name: Frontend Build & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --frozen-lockfile
+
+      - name: Run lint
+        working-directory: frontend
+        run: npm run lint
+        continue-on-error: false
+
+      - name: Run type check
+        working-directory: frontend
+        run: npm run type-check
+        continue-on-error: true
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test -- --passWithNoTests --reporter=verbose
+        continue-on-error: true
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Verify build output
+        run: |
+          if [ ! -d "frontend/dist" ]; then
+            echo "ERROR: dist directory not found after build"
+            exit 1
+          fi
+          echo "Build output size:"
+          du -sh frontend/dist/
+
+  # ── Build & Push Docker Images ───────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Docker Images
+    needs: [test-backend, test-parking-anpr, test-frontend]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for backend image
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/road-intelligence-backend
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./infrastructure/docker/Dockerfile.backend
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata for frontend image
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/road-intelligence-frontend
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./infrastructure/docker/Dockerfile.frontend
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata for parking ANPR image
+        id: meta-parking-anpr
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/road-intelligence-parking-anpr
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push parking ANPR image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./services/parking_anpr
+          file: ./infrastructure/docker/Dockerfile.parking_anpr
+          push: true
+          tags: ${{ steps.meta-parking-anpr.outputs.tags }}
+          labels: ${{ steps.meta-parking-anpr.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image digest summary
+        run: |
+          echo "### Docker Images Published 🐳" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | Tags |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|------|" >> $GITHUB_STEP_SUMMARY
+          echo "| backend | ${{ steps.meta-backend.outputs.tags }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| frontend | ${{ steps.meta-frontend.outputs.tags }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| parking-anpr | ${{ steps.meta-parking-anpr.outputs.tags }} |" >> $GITHUB_STEP_SUMMARY
